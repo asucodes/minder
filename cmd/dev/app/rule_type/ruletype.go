@@ -17,6 +17,7 @@ func CmdRuleType() *cobra.Command {
 	rtCmd.AddCommand(CmdLint())
 	rtCmd.AddCommand(CmdValidateUpdate())
 	rtCmd.AddCommand(CmdInit())
+	rtCmd.AddCommand(CmdApply())
 
 	return rtCmd
 }

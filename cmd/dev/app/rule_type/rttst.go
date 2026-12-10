@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	internalds "github.com/mindersec/minder/internal/datasources"
@@ -64,6 +65,7 @@ func CmdTest() *cobra.Command {
 	testCmd.Flags().StringP("provider-config", "c", "", "YAML file containing the provider configuration (optional)")
 	testCmd.Flags().StringP("remediate-status", "", "", "The previous remediate status (optional)")
 	testCmd.Flags().StringP("remediate-metadata", "", "", "YAML file containing the remediate metadata (optional)")
+	testCmd.Flags().String("plan-out", "", "if the rule fails, write its remediation plan to this file (optional)")
 	testCmd.Flags().StringP("token", "t", "", "token to authenticate to the provider."+
 		"Can also be set via the TEST_AUTH_TOKEN environment variable.")
 	testCmd.Flags().StringArrayP("data-source", "d", []string{}, "YAML file containing the data source to test the rule with")
@@ -212,8 +214,22 @@ func testCmdRun(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("error creating selectors: %w", err)
 	}
 
-	return runEvaluationForRules(cmd, eng, ewp, profSel, remediateStatus, remMetadata, rules, actionEngine, prov)
+	planOut, err := cmd.Flags().GetString("plan-out")
+	if err != nil {
+		return err
+	}
+	var planFn planFunc
+	if planOut != "" {
+		planFn = func(ctx context.Context, ent proto.Message, es *engif.EvalStatusParams) error {
+			return writeRemediationPlan(ctx, cmd, ruletype, prov, ent, ewp.Entity.Name, es, planOut)
+		}
+	}
+
+	return runEvaluationForRules(cmd, eng, ewp, profSel, remediateStatus, remMetadata, rules, actionEngine, prov, planFn)
 }
+
+// planFunc writes a remediation plan for one evaluated rule.
+type planFunc func(ctx context.Context, ent proto.Message, evalStatus *engif.EvalStatusParams) error
 
 func getProfileSelectors(entType minderv1.Entity, profile *minderv1.Profile) (selectors.Selection, error) {
 	selectorEnv := selectors.NewEnv()
@@ -249,6 +265,7 @@ func runEvaluationForRules(
 	frags []*minderv1.Profile_Rule,
 	actionEngine *actions.RuleActionsEngine,
 	prov provifv1.Provider,
+	planFn planFunc,
 ) error {
 	for _, frag := range frags {
 		val := eng.GetRuleInstanceValidator()
@@ -293,6 +310,12 @@ func runEvaluationForRules(
 
 		// Perform the actions, if any
 		evalStatus.SetActionsErr(ctx, actionEngine.DoActions(ctx, inf.Entity, evalStatus))
+
+		if planFn != nil {
+			if err := planFn(ctx, inf.Entity, evalStatus); err != nil {
+				return err
+			}
+		}
 
 		if errors.IsActionFatalError(evalStatus.GetActionsErr().RemediateErr) {
 			cmd.Printf("Remediation failed with fatal error: %s", evalStatus.GetActionsErr().RemediateErr)
