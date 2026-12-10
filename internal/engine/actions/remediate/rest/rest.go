@@ -14,11 +14,12 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/google/go-github/v63/github"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/mindersec/minder/internal/engine/actions/remediate/plan"
 	"github.com/mindersec/minder/internal/engine/interfaces"
 	"github.com/mindersec/minder/internal/util"
 	pb "github.com/mindersec/minder/pkg/api/protobuf/go/minder/v1"
@@ -131,6 +132,46 @@ func (r *Remediator) Do(
 		return nil, engerrors.ErrActionSkipped
 	}
 
+	step, err := r.render(ctx, entity, params)
+	if err != nil {
+		return nil, err
+	}
+
+	zerolog.Ctx(ctx).Debug().
+		Msgf("remediating with endpoint: [%s] and body [%+v]", step.Endpoint, step.Body)
+
+	switch r.setting {
+	case models.ActionOptOn:
+		err = plan.ExecuteHTTP(ctx, r.cli, step)
+	case models.ActionOptDryRun:
+		err = r.dryRun(ctx, step)
+	case models.ActionOptOff, models.ActionOptUnknown:
+		err = errors.New("unexpected action")
+	}
+	return nil, err
+}
+
+// Plan renders the remediation into a single REST call without sending it.
+func (r *Remediator) Plan(
+	ctx context.Context, entity proto.Message, params interfaces.ActionsParams,
+) (*plan.Plan, error) {
+	step, err := r.render(ctx, entity, params)
+	if err != nil {
+		return nil, err
+	}
+	return &plan.Plan{
+		Version:     plan.Version,
+		Remediation: RemediateType,
+		Requires:    plan.GitHubPermissionsForHTTP(step.Method, step.Endpoint),
+		Steps:       []plan.Step{{HTTP: step}},
+	}, nil
+}
+
+// render fills in the method, endpoint and body templates. Do and Plan both
+// use it, so a plan is exactly what a live remediation would send.
+func (r *Remediator) render(
+	ctx context.Context, entity protoreflect.ProtoMessage, params interfaces.ActionsParams,
+) (*plan.HTTPStep, error) {
 	retp := &EndpointTemplateParams{
 		Entity:  entity,
 		Profile: params.GetRule().Def,
@@ -157,66 +198,15 @@ func (r *Remediator) Do(
 		}
 	}
 
-	zerolog.Ctx(ctx).Debug().
-		Msgf("remediating with endpoint: [%s] and body [%+v]", endpoint.String(), body.String())
-
-	var err error
-	switch r.setting {
-	case models.ActionOptOn:
-		err = r.run(ctx, method.String(), endpoint.String(), body.Bytes())
-	case models.ActionOptDryRun:
-		err = r.dryRun(ctx, method.String(), endpoint.String(), body.String())
-	case models.ActionOptOff, models.ActionOptUnknown:
-		err = errors.New("unexpected action")
-	}
-	return nil, err
+	return &plan.HTTPStep{
+		Method:   strings.ToUpper(method.String()),
+		Endpoint: endpoint.String(),
+		Body:     body.String(),
+	}, nil
 }
 
-func (r *Remediator) run(ctx context.Context, method string, endpoint string, body []byte) error {
-	// create an empty map, not a nil map to avoid passing nil to NewRequest
-	bodyJson := make(map[string]any)
-
-	if len(body) > 0 {
-		err := json.Unmarshal(body, &bodyJson)
-		if err != nil {
-			return fmt.Errorf("cannot unmarshal body: %w", err)
-		}
-	}
-
-	req, err := r.cli.NewRequest(strings.ToUpper(method), endpoint, bodyJson)
-	if err != nil {
-		return fmt.Errorf("cannot create request: %w", err)
-	}
-
-	resp, err := r.cli.Do(ctx, req)
-	if resp != nil {
-		defer func() {
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				log.Printf("cannot close response body: %v", closeErr)
-			}
-		}()
-	}
-	if err != nil {
-		var respErr *github.ErrorResponse
-		if errors.As(err, &respErr) {
-			zerolog.Ctx(ctx).Error().Msgf("Error message: %v", respErr.Message)
-			for _, e := range respErr.Errors {
-				zerolog.Ctx(ctx).Error().Msgf("Field: %s, Message: %s", e.Field, e.Message)
-			}
-		}
-		return fmt.Errorf("cannot make request: %w", err)
-	}
-	// Some providers (the generic REST and GitLab clients) pass non-2xx
-	// responses through without an error - translate the status into a
-	// failure here.
-	if httpErr := engerrors.HTTPErrorCodeToErr(resp.StatusCode); httpErr != nil {
-		return engerrors.NewErrActionFailed("remediation failed: HTTP status %d: %s", resp.StatusCode, httpErr)
-	}
-	return nil
-}
-
-func (r *Remediator) dryRun(ctx context.Context, method, endpoint, body string) error {
-	curlCmd, err := util.GenerateCurlCommand(ctx, method, r.cli.GetBaseURL(), endpoint, body)
+func (r *Remediator) dryRun(ctx context.Context, step *plan.HTTPStep) error {
+	curlCmd, err := util.GenerateCurlCommand(ctx, step.Method, r.cli.GetBaseURL(), step.Endpoint, step.Body)
 	if err != nil {
 		return fmt.Errorf("cannot generate curl command: %w", err)
 	}
