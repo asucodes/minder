@@ -139,7 +139,11 @@ func applyCmdRun(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return fmt.Errorf("provider does not implement the REST trait: %w", err)
 	}
-	if err := plan.Execute(ctx, cli, p); err != nil {
+	done, err := plan.Execute(ctx, cli, p)
+	for _, d := range done {
+		cmd.Printf("Done: %s\n", d)
+	}
+	if err != nil {
 		return err
 	}
 	cmd.Printf("Applied\n")

@@ -23,30 +23,34 @@ import (
 // ErrStale is returned when the repository changed after the plan was made.
 var ErrStale = errors.New("plan is stale")
 
-// Execute runs every step of the plan in order.
-func Execute(ctx context.Context, cli provifv1.REST, p *Plan) error {
+// Execute runs every step of the plan in order and returns a one-line
+// summary of each step it completed.
+func Execute(ctx context.Context, cli provifv1.REST, p *Plan) ([]string, error) {
 	if p.Version != Version {
-		return fmt.Errorf("unsupported plan version %d", p.Version)
+		return nil, fmt.Errorf("unsupported plan version %d", p.Version)
 	}
+	done := make([]string, 0, len(p.Steps))
 	for i, s := range p.Steps {
 		var err error
 		switch {
 		case s.HTTP != nil:
-			err = ExecuteHTTP(ctx, cli, s.HTTP)
+			if err = ExecuteHTTP(ctx, cli, s.HTTP); err == nil {
+				done = append(done, fmt.Sprintf("%s %s", strings.ToUpper(s.HTTP.Method), s.HTTP.Endpoint))
+			}
 		case s.PullRequest != nil:
 			var n int
-			n, err = ExecutePullRequest(ctx, cli, s.PullRequest)
-			if err == nil {
-				zerolog.Ctx(ctx).Info().Int("pr_number", n).Msg("pull request opened")
+			if n, err = ExecutePullRequest(ctx, cli, s.PullRequest); err == nil {
+				done = append(done, fmt.Sprintf("opened pull request #%d on %s/%s",
+					n, s.PullRequest.Owner, s.PullRequest.Repo))
 			}
 		default:
 			err = errors.New("empty step")
 		}
 		if err != nil {
-			return fmt.Errorf("step %d: %w", i+1, err)
+			return done, fmt.Errorf("step %d: %w", i+1, err)
 		}
 	}
-	return nil
+	return done, nil
 }
 
 // ExecuteHTTP makes one rendered REST call. The server-side rest remediator

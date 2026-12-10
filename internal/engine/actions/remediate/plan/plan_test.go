@@ -118,6 +118,17 @@ func TestExecutePullRequest(t *testing.T) {
 	assert.Equal(t, "main", f.calls[5].body["base"])
 }
 
+func TestExecuteReportsSteps(t *testing.T) {
+	t.Parallel()
+	f := &fakeREST{responses: map[string]string{"PATCH /repos/o/r": `{}`}}
+	done, err := Execute(context.Background(), f, &Plan{Version: Version, Steps: []Step{
+		{HTTP: &HTTPStep{Method: "patch", Endpoint: "/repos/o/r"}},
+		{HTTP: &HTTPStep{Method: "PUT", Endpoint: "/repos/o/r/missing"}},
+	}})
+	require.Error(t, err)
+	assert.Equal(t, []string{"PATCH /repos/o/r"}, done, "reports what ran before the failure")
+}
+
 func TestExecutePullRequestRefusesStalePlan(t *testing.T) {
 	t.Parallel()
 	f := &fakeREST{responses: map[string]string{
@@ -130,7 +141,7 @@ func TestExecutePullRequestRefusesStalePlan(t *testing.T) {
 
 func TestExecuteRejectsUnknownVersion(t *testing.T) {
 	t.Parallel()
-	err := Execute(context.Background(), &fakeREST{}, &Plan{Version: 99})
+	_, err := Execute(context.Background(), &fakeREST{}, &Plan{Version: 99})
 	require.Error(t, err)
 }
 
